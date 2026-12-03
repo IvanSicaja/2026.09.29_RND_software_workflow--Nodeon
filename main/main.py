@@ -137,7 +137,7 @@ except ModelLoadError as _ex:
     MODEL_ERROR = str(_ex)
 
 APP_NAME = "Nodeon"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 COLLAPSED = 1                      # QTextBlock.userState() bit of a folded branch
 
 # Status marks for branch names (bits 1-8 of QTextBlock.userState(): 0 = none,
@@ -617,7 +617,72 @@ class Theme:
             self.selection = "#bcd4f5"
 
 
+# ---- window title bar (Windows): dark together with the dark theme -----------
+DARK_THEME = False                       # the theme Nodeon shows right now
+
+
+def title_bar_supported() -> bool:
+    return sys.platform == "win32"
+
+
+def _dwm_set_dark(hwnd: int, dark: bool) -> bool:
+    """Ask Windows 10/11 to draw the title bar of this window dark (or light) and
+    redraw it right away - otherwise Windows repaints it only after the window
+    was minimised / maximised."""
+    import ctypes
+    value = ctypes.c_int(1 if dark else 0)
+    ok = False
+    for attribute in (20, 19):           # DWMWA_USE_IMMERSIVE_DARK_MODE (new / old builds)
+        if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd), attribute, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+            ok = True
+            break
+    # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    ctypes.windll.user32.SetWindowPos(ctypes.c_void_p(hwnd), None, 0, 0, 0, 0,
+                                      0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+    return ok
+
+
+def apply_title_bar(widget: QWidget, dark: Optional[bool] = None) -> None:
+    """Title bar of a real window (main window, dialog, message) in the theme colour."""
+    if not title_bar_supported() or widget is None or not widget.isWindow():
+        return
+    if widget.windowType() not in (Qt.WindowType.Window, Qt.WindowType.Dialog,
+                                   Qt.WindowType.Sheet):
+        return                            # tool tips, menus, pop-ups have no title bar
+    try:
+        _dwm_set_dark(int(widget.winId()), DARK_THEME if dark is None else dark)
+    except Exception:                     # never let the title bar colour stop Nodeon
+        pass
+
+
+class TitleBarFilter(QObject):
+    """Every window that appears gets its title bar in the theme colour before it
+    is drawn the first time (no white title bar at the start)."""
+
+    def eventFilter(self, obj, e) -> bool:
+        if e.type() == QEvent.Type.Show and isinstance(obj, QWidget) and obj.isWindow():
+            apply_title_bar(obj)
+        return False
+
+
+_TITLE_BAR_FILTER: Optional[TitleBarFilter] = None
+
+
 def apply_app_palette(app: QApplication, dark: bool) -> None:
+    global DARK_THEME, _TITLE_BAR_FILTER
+    DARK_THEME = bool(dark)
+    if _TITLE_BAR_FILTER is None and app is not None:
+        _TITLE_BAR_FILTER = TitleBarFilter(app)
+        app.installEventFilter(_TITLE_BAR_FILTER)
+    if app is not None:
+        for w in app.topLevelWidgets():          # windows that are open already
+            if w.isVisible():
+                apply_title_bar(w)
+    _apply_app_palette(app, dark)
+
+
+def _apply_app_palette(app: QApplication, dark: bool) -> None:
     app.setStyle("Fusion")
     if not dark:
         app.setPalette(app.style().standardPalette())
@@ -3419,7 +3484,8 @@ class EditNodeDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, parent: QWidget, opts: tm.FormatOptions, format_on_save: bool) -> None:
+    def __init__(self, parent: QWidget, opts: tm.FormatOptions, format_on_save: bool,
+                 save_on_close: Optional[bool] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
         form = QFormLayout(self)
@@ -3434,6 +3500,12 @@ class SettingsDialog(QDialog):
         form.addRow("Explanation ➡️ column (minimum)", self.min_col)
         form.addRow("Spaces between longest name and ➡️", self.gap)
         form.addRow(self.on_save)
+        self.save_on_close = QCheckBox("Closing Nodeon saves all trees without asking")
+        self.save_on_close.setChecked(bool(save_on_close))
+        if save_on_close is not None:            # only in the window with tabs
+            form.addRow(self.save_on_close)
+        else:
+            self.save_on_close.hide()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                    | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -4619,9 +4691,13 @@ class MainWindow(QMainWindow):
             self.shell.sync_settings(self, dark=dark)
 
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self, self.editor.options, self.format_on_save)
+        on_close = (self.settings.value(SAVE_ON_CLOSE_KEY, False, type=bool)
+                    if self.shell is not None else None)
+        dlg = SettingsDialog(self, self.editor.options, self.format_on_save, on_close)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
+        if self.shell is not None:
+            self.settings.setValue(SAVE_ON_CLOSE_KEY, dlg.save_on_close.isChecked())
         self.editor.options = tm.FormatOptions(dlg.min_col.value(), dlg.gap.value())
         self.format_on_save = dlg.on_save.isChecked()
         self.settings.setValue("min_comment_column", dlg.min_col.value())
@@ -4772,10 +4848,12 @@ def ask_missing_file(parent: QWidget, path: str,
     box.exec()
     clicked = box.clickedButton()
     RECORDER.note("missing", f"{path}: {clicked.text() if clicked else 'closed'}")
-    if clicked is remove:
+    is_remove, is_locate = clicked is remove, clicked is locate
+    box.deleteLater()
+    if is_remove:
         replace_recent_path(settings, path, None)
         return "remove", None
-    if clicked is not locate:
+    if not is_locate:
         return "skip", None
     start = os.path.join(_nearest_existing_folder(path), os.path.basename(path))
     new, _ = QFileDialog.getOpenFileName(parent, f"Locate “{os.path.basename(path)}”", start,
@@ -4800,6 +4878,8 @@ def _same_file(a: Optional[str], b: Optional[str]) -> bool:
     return bool(a and b) and (os.path.normcase(os.path.abspath(a))
                               == os.path.normcase(os.path.abspath(b)))
 
+
+SAVE_ON_CLOSE_KEY = "save_all_on_close"   # True = closing Nodeon saves all trees, no question
 
 # --------------------------------------------------------------------------- #
 # The main window with tabs (one tab per tree, like PyCharm)
@@ -5114,6 +5194,63 @@ class TabbedWindow(QMainWindow):
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
 
+    # ---- closing Nodeon: one question for all unsaved trees --------------------
+    def modified_pages(self) -> List[MainWindow]:
+        return [p for p in self.pages() if p.editor.document().isModified()]
+
+    def _save_before_quit(self) -> bool:
+        """True = Nodeon may close. With unsaved trees one question is asked:
+        Save all / Don't save / Cancel, with 'Don't ask again' (= always save all)."""
+        pages = self.modified_pages()
+        if not pages:
+            return True
+        if self.settings.value(SAVE_ON_CLOSE_KEY, False, type=bool):
+            RECORDER.note("close", "saving all trees automatically (don't ask again)")
+            return self._save_pages(pages)
+        names = [os.path.basename(p.path) if p.path else "Untitled" for p in pages]
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(f"{APP_NAME} - close")
+        if len(pages) == 1:
+            box.setText(f"Save the changes to “{names[0]}” before closing {APP_NAME}?")
+        else:
+            box.setText(f"Save the changes to these {len(pages)} trees before closing {APP_NAME}?")
+        box.setInformativeText("\n".join(f"• {n}" for n in names)
+                               + "\n\nWithout saving, the changes are lost.")
+        save = box.addButton("Save all" if len(pages) > 1 else "Save",
+                             QMessageBox.ButtonRole.AcceptRole)
+        discard = box.addButton("Don't save", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(save)
+        check = QCheckBox("Don't ask again - always save all trees when closing")
+        check.setToolTip("Can be switched off again in View > Settings")
+        box.setCheckBox(check)
+        box.exec()
+        clicked = box.clickedButton()
+        dont_ask = check.isChecked()
+        RECORDER.note("close", f"asked to save {names}: "
+                               f"{clicked.text() if clicked else 'closed'}, "
+                               f"don't ask again={dont_ask}")
+        clicked_save, clicked_discard = clicked is save, clicked is discard
+        box.deleteLater()
+        if clicked_save:
+            if dont_ask:
+                self.settings.setValue(SAVE_ON_CLOSE_KEY, True)
+            return self._save_pages(pages)
+        if clicked_discard:
+            for page in pages:
+                page.editor.document().setModified(False)
+            return True
+        return False                              # Cancel / dialog closed: stay open
+
+    def _save_pages(self, pages: List[MainWindow]) -> bool:
+        for page in pages:
+            self.activate(page)                   # a "Save as" dialog shows which tree
+            if not page.save():
+                return False                      # not saved (e.g. Save as cancelled)
+            page.editor.document().setModified(False)
+        return True
+
     def dropEvent(self, e) -> None:
         paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
         if paths:
@@ -5122,16 +5259,9 @@ class TabbedWindow(QMainWindow):
 
     def closeEvent(self, e) -> None:
         self.save_session()                       # before any tab is closed
-        current = self.current()
-        for page in [current] + [p for p in self.pages() if p is not current]:
-            if page is None:
-                continue
-            if page.editor.document().isModified():
-                self.activate(page)
-                if not page.maybe_save():
-                    e.ignore()
-                    return
-                page.editor.document().setModified(False)
+        if not self._save_before_quit():
+            e.ignore()
+            return
         self.save_session()                       # "Save as" may have changed paths
         self._closing = True
         for page in self.pages():

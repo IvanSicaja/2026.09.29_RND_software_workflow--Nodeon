@@ -89,6 +89,11 @@ class _ShellTest(unittest.TestCase):
         def box_exec(box):
             test.boxes.append(box.text() + " | " + box.informativeText())
             want = test.box_answers.pop(0) if test.box_answers else None
+            if want and want.endswith("+check"):           # tick "Don't ask again"
+                want = want[:-len("+check")]
+                box.checkBox().setChecked(True)
+            test.last_buttons = [b.text() for b in box.buttons()]
+            test.last_check = box.checkBox().text() if box.checkBox() else None
             for b in box.buttons():
                 if want is not None and b.text() == want:
                     b.click()
@@ -487,11 +492,10 @@ class SessionTests(_ShellTest):
         w = self.shell()
         pa, pb = w.open_paths([a, b])
         QTest.keyClicks(pa.editor, "Q")
-        self.questions = ["Cancel"]
+        self.box_answers = ["Cancel"]
         w.close()
         self.assertTrue(w.isVisible())                           # Cancel keeps Nodeon open
-        self.assertIs(w.current(), pa)                           # shows the tab it asks about
-        self.questions = ["Discard"]
+        self.box_answers = ["Don't save"]
         w.close()
         self.assertFalse(w.isVisible())
         w2 = self.shell()
@@ -579,6 +583,207 @@ class SessionTests(_ShellTest):
         s.sync()
         w = self.shell()
         self.assertEqual(self.names(w), ["a.txt"])
+
+
+# --------------------------------------------------------------------------- #
+class CloseQuestionTests(_ShellTest):
+    """Closing Nodeon with unsaved trees: one question for all of them, with
+    'Don't ask again' = always save all when closing."""
+
+    def edit(self, page, text="EDIT"):
+        cur = page.editor.textCursor()
+        cur.movePosition(QTextCursor.MoveOperation.End)
+        page.editor.setTextCursor(cur)
+        QTest.keyClicks(page.editor, text)
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_nothing_changed_no_question(self):
+        a = self.make("a.txt")
+        w = self.shell()
+        w.open_paths([a])
+        w.close()
+        self.assertFalse(w.isVisible())
+        self.assertEqual(self.boxes, [])
+
+    def test_one_question_lists_all_unsaved_trees(self):
+        a, b, c = self.make("a.txt"), self.make("b.txt"), self.make("c.txt")
+        w = self.shell()
+        pa, pb, pc = w.open_paths([a, b, c])
+        self.edit(pa)
+        self.edit(pc)
+        self.box_answers = ["Cancel"]
+        w.close()
+        self.assertEqual(len(self.boxes), 1)                     # ONE question
+        self.assertIn("these 2 trees", self.boxes[0])
+        self.assertIn("• a.txt", self.boxes[0])
+        self.assertIn("• c.txt", self.boxes[0])
+        self.assertNotIn("b.txt", self.boxes[0])
+        self.assertEqual([t for t in self.last_buttons if t in ("Save all", "Don't save")],
+                         ["Save all", "Don't save"])
+        self.assertIn("Don't ask again", self.last_check)
+        self.assertTrue(w.isVisible())                           # Cancel: stays open
+        self.assertTrue(pa.editor.document().isModified())
+        self.assertNotIn("EDIT", self.read(a))
+
+    def test_save_all_saves_every_tree(self):
+        a, b = self.make("a.txt"), self.make("b.txt")
+        w = self.shell()
+        pa, pb = w.open_paths([a, b])
+        self.edit(pa, "AAA")
+        self.edit(pb, "BBB")
+        self.box_answers = ["Save all"]
+        w.close()
+        self.assertFalse(w.isVisible())
+        self.assertIn("AAA", self.read(a))
+        self.assertIn("BBB", self.read(b))
+        self.assertFalse(w.settings.value("save_all_on_close", False, type=bool))
+
+    def test_dont_save_closes_without_saving(self):
+        a = self.make("a.txt")
+        w = self.shell()
+        (pa,) = w.open_paths([a])
+        self.edit(pa)
+        self.box_answers = ["Don't save+check"]                  # checkbox ignored here
+        w.close()
+        self.assertFalse(w.isVisible())
+        self.assertIn("Save the changes to “a.txt”", self.boxes[0])
+        self.assertNotIn("EDIT", self.read(a))
+        self.assertFalse(w.settings.value("save_all_on_close", False, type=bool))
+
+    def test_dont_ask_again_saves_automatically_next_time(self):
+        a, b = self.make("a.txt"), self.make("b.txt")
+        w = self.shell()
+        pa, pb = w.open_paths([a, b])
+        self.edit(pa, "FIRST")
+        self.box_answers = ["Save+check"]
+        w.close()
+        self.assertIn("FIRST", self.read(a))
+        self.assertTrue(w.settings.value("save_all_on_close", False, type=bool))
+        w2 = self.shell()                                        # next start
+        self.boxes.clear()
+        self.edit(w2.find_page(a), "SECOND")
+        self.edit(w2.find_page(b), "THIRD")
+        w2.close()
+        self.assertFalse(w2.isVisible())
+        self.assertEqual(self.boxes, [])                         # not asked any more
+        self.assertIn("SECOND", self.read(a))
+        self.assertIn("THIRD", self.read(b))
+
+    def test_settings_can_switch_automatic_saving_off_again(self):
+        a = self.make("a.txt")
+        w = self.shell()
+        (pa,) = w.open_paths([a])
+        w.settings.setValue("save_all_on_close", True)
+        seen = {}
+        orig = app_module.SettingsDialog.exec
+
+        def fake_exec(dlg):
+            seen["shown"] = dlg.save_on_close.isVisibleTo(dlg)
+            seen["checked"] = dlg.save_on_close.isChecked()
+            dlg.save_on_close.setChecked(False)
+            return int(app_module.QDialog.DialogCode.Accepted)
+        app_module.SettingsDialog.exec = fake_exec
+        try:
+            pa.open_settings()
+        finally:
+            app_module.SettingsDialog.exec = orig
+        self.assertTrue(seen["shown"])
+        self.assertTrue(seen["checked"])
+        self.assertFalse(w.settings.value("save_all_on_close", True, type=bool))
+        self.edit(pa)
+        self.box_answers = ["Cancel"]
+        w.close()
+        self.assertEqual(len(self.boxes), 1)                     # asked again
+        self.assertTrue(w.isVisible())
+
+    def test_untitled_tree_save_as_cancelled_keeps_nodeon_open(self):
+        a = self.make("a.txt")
+        w = self.shell()
+        (pa,) = w.open_paths([a])
+        untitled = w.new_tab()
+        self.edit(untitled)
+        self.edit(pa, "SAVED")
+        self.box_answers = ["Save all"]
+        app_module.QFileDialog.getSaveFileName = staticmethod(lambda *x, **k: ("", ""))
+        try:
+            w.close()
+        finally:
+            app_module.QFileDialog.getSaveFileName = self._orig_save_name
+        self.assertTrue(w.isVisible())                           # not everything was saved
+        self.assertIs(w.current(), untitled)                     # shows the tree to save
+
+    def test_untitled_tree_save_as(self):
+        w = self.shell()
+        page = w.current()
+        self.edit(page, "NEW")
+        target = os.path.join(self.dir, "new-tree.txt")
+        self.box_answers = ["Save"]
+        app_module.QFileDialog.getSaveFileName = staticmethod(lambda *x, **k: (target, ""))
+        try:
+            w.close()
+        finally:
+            app_module.QFileDialog.getSaveFileName = self._orig_save_name
+        self.assertFalse(w.isVisible())
+        self.assertIn("NEW", self.read(target))
+        w2 = self.shell()
+        self.assertEqual(self.names(w2), ["new-tree.txt"])       # remembered for next start
+
+
+class TitleBarTests(_ShellTest):
+    """Windows draws the title bar; Nodeon asks for a dark one with the dark theme
+    before the window is shown (checked here with a stand-in for the Windows call)."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self._orig_supported = app_module.title_bar_supported
+        self._orig_dwm = app_module._dwm_set_dark
+        app_module.title_bar_supported = lambda: True
+        app_module._dwm_set_dark = lambda hwnd, dark: self.calls.append((hwnd, dark)) or True
+
+    def tearDown(self):
+        app_module.title_bar_supported = self._orig_supported
+        app_module._dwm_set_dark = self._orig_dwm
+        super().tearDown()
+
+    def test_title_bar_follows_the_theme_from_the_start(self):
+        s = app_module.QSettings("Nodeon", "Nodeon")
+        s.setValue("dark", True)
+        s.sync()
+        w = self.shell()
+        hwnd = int(w.winId())
+        self.assertIn((hwnd, True), self.calls)                  # dark right at the start
+        page = w.current()
+        self.assertFalse(page.testAttribute(Qt.WidgetAttribute.WA_NativeWindow))  # tabs untouched
+        self.calls.clear()
+        page.a_dark.trigger()                                    # light theme
+        self.assertIn((hwnd, False), self.calls)
+        self.calls.clear()
+        page.a_dark.trigger()                                    # dark again
+        self.assertIn((hwnd, True), self.calls)
+
+    def test_dialogs_get_the_dark_title_bar_too(self):
+        s = app_module.QSettings("Nodeon", "Nodeon")
+        s.setValue("dark", True)
+        s.sync()
+        w = self.shell()
+        self.calls.clear()
+        dlg = app_module.SettingsDialog(w, app_module.tm.FormatOptions(), True, False)
+        dlg.show()
+        QTest.qWait(10)
+        self.assertIn((int(dlg.winId()), True), self.calls)
+        dlg.close()
+
+    def test_problem_with_the_windows_call_never_stops_nodeon(self):
+        def broken(hwnd, dark):
+            raise OSError("no dwmapi")
+        app_module._dwm_set_dark = broken
+        w = self.shell()
+        w.current().a_dark.trigger()
+        self.assertTrue(w.isVisible())
 
 
 # --------------------------------------------------------------------------- #

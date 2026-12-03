@@ -31,14 +31,14 @@ git status
 git log --oneline
 
 git commit -m "
-v1.3.4
+v1.4.0 - .exe release | gamma
 
 ### TODOs / To Fix
 
 ### Fixed / Improved
-- added multi tab support so multiple files open in the same window
-- added Open Recent option next to the open icon
-- restored last opened files automatically on application start
+- fixed title bar and window frame to always use dark mode on first open
+- added close confirmation popup asking to save all open files
+- added do not ask again checkbox that enables automatic save on future closes
 
 ### Added / New Features
 
