@@ -17,11 +17,16 @@ The file on disk is always pure UTF-8 text in this format:
 """
 from __future__ import annotations
 
+import collections
+import difflib
 import json
 import os
+import platform
 import re
 import secrets
 import sys
+import threading
+import time
 import traceback
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -29,9 +34,10 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-from PySide6.QtCore import (QByteArray, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF,
-                            QSaveFile, QSettings, QSize, QStandardPaths, Qt, QTimer, Signal)
-from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QFontMetrics, QFontMetricsF,
+from PySide6.QtCore import (QByteArray, QEvent, QIODevice, QObject, QPoint, QPointF, QRect,
+                            QRectF, QSaveFile, QSettings, QSize, QStandardPaths, Qt, QTimer,
+                            QUrl, Signal)
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QFontMetricsF,
                            QIcon, QPainterPath, QPen, QPixmap,
                            QKeySequence, QPainter, QPalette, QPolygonF,
                            QSyntaxHighlighter, QTextCharFormat, QTextCursor,
@@ -53,7 +59,8 @@ REQUIRED_MODEL_NAMES = ("FormatOptions", "Node", "TreeDocument", "TreeError", "p
                         "node_after_subtree", "node_keys", "line_segments", "add_span",
                         "subtract_range", "is_covered", "resolve_span", "word_at",
                         "delete_row", "marker_at", "MARKER", "paste_lines",
-                        "looks_like_tree", "normalize_paste", "replace_columns")
+                        "looks_like_tree", "normalize_paste", "replace_columns",
+                        "insert_comment_gap", "insert_comment_lines")
 
 
 class ModelLoadError(Exception):
@@ -127,7 +134,7 @@ except ModelLoadError as _ex:
     MODEL_ERROR = str(_ex)
 
 APP_NAME = "Nodeon"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 COLLAPSED = 1                      # QTextBlock.userState() bit of a folded branch
 
 # Status marks for branch names (bits 1-8 of QTextBlock.userState(): 0 = none,
@@ -1035,6 +1042,50 @@ class TreeEditor(QPlainTextEdit):
             return True
         return False
 
+    def self_check(self) -> List[str]:
+        """Consistency checks for the problem report. [] = everything is fine."""
+        problems: List[str] = []
+        text = self.toPlainText()
+        lines = text.split("\n")
+        try:
+            if self._rev_ok():
+                _, fresh = tm.parse(text)
+                if fresh.kinds != self._map.kinds:
+                    first = next((i for i, (a, b) in enumerate(zip(fresh.kinds, self._map.kinds))
+                                  if a != b), min(len(fresh.kinds), len(self._map.kinds)))
+                    problems.append(f"Line types differ from the text from line {first + 1} on "
+                                    f"(text has {len(fresh.kinds)} lines, map has "
+                                    f"{len(self._map.kinds)})")
+                else:
+                    for i, (a, b) in enumerate(zip(fresh.nodes, self._map.nodes)):
+                        if (a.name if a else None) != (b.name if b else None):
+                            problems.append(f"Line {i + 1}: editor thinks it belongs to "
+                                            f"{getattr(b, 'name', None)!r}, text says "
+                                            f"{getattr(a, 'name', None)!r}")
+                            break
+            out, _ = tm.render(tm.parse(text)[0], self.options, preserve_columns=True)
+            if len(out.split("\n")) != len(lines):
+                problems.append(f"Re-drawing the tree would change the number of lines "
+                                f"({len(lines)} -> {len(out.split(chr(10)))})")
+            cur = self.textCursor()
+            if not cur.block().isVisible():
+                problems.append(f"The cursor is inside a folded (hidden) line {cur.blockNumber() + 1}")
+            else:
+                r = self.cursorRect(cur)
+                hit = self.cursorForPosition(QPoint(r.left() + 1, r.center().y()))
+                if (self.viewport().rect().contains(r.center())
+                        and hit.blockNumber() != cur.blockNumber()):
+                    problems.append(f"The cursor is drawn on line {hit.blockNumber() + 1} but "
+                                    f"edits line {cur.blockNumber() + 1}")
+            n = self.document().blockCount()
+            for h, (a, b) in self._ranges.items():
+                if not (0 <= h < n and 0 <= a <= b < n):
+                    problems.append(f"Fold range of line {h + 1} is outside the text")
+                    break
+        except Exception as ex:                       # the check itself must never crash
+            problems.append(f"Self-check failed: {type(ex).__name__}: {ex}")
+        return problems
+
     # ---- structural editing ----------------------------------------------
     def _replace_text(self, new: str) -> None:
         old = self.toPlainText()
@@ -1100,6 +1151,10 @@ class TreeEditor(QPlainTextEdit):
         self._ranges = lm.fold_ranges()
         self._parsed_rev = self.document().revision()
         self._timer.stop()
+        # Something the text cannot show yet (e.g. a new top-level item without a
+        # name)? Then the rendered state is used for the cursor now, and the text
+        # is read again before the next command, so both always agree.
+        stale = tm.parse(text)[1].kinds != lm.kinds
 
         collapsed = {lm.line_of(n) for n in collapsed_nodes if n is not None}
         collapsed.discard(None)
@@ -1122,6 +1177,9 @@ class TreeEditor(QPlainTextEdit):
         self.ensureCursorVisible()
         if message:
             self.statusMessage.emit(message)
+        if stale:
+            self._parsed_rev = -1
+            self._timer.start()
         return True
 
     def _place_cursor(self, node: tm.Node, mode: str, offset: Optional[int]) -> None:
@@ -1521,6 +1579,7 @@ class TreeEditor(QPlainTextEdit):
         kind = self._map.kinds[line]
         node = self._map.nodes[line]
         comment_index = self._comment_numbers().get(line, 0)
+        gap_index = self._map.comment_gap_at.get(line) if kind == tm.KIND_GAP else None
         preamble_index = sum(1 for k in self._map.kinds[:line] if k == tm.KIND_PREAMBLE)
         if kind == tm.KIND_NODE and node is not None and node.parent is None:
             self.statusMessage.emit("Nothing to delete here")
@@ -1533,7 +1592,7 @@ class TreeEditor(QPlainTextEdit):
             what = "Line deleted"
 
         def op(_n):
-            tm.delete_row(self._model, kind, node, comment_index, preamble_index)
+            tm.delete_row(self._model, kind, node, comment_index, preamble_index, gap_index)
             return None, "keep"
 
         if not self.run_op(op, require_node=False):
@@ -1565,6 +1624,22 @@ class TreeEditor(QPlainTextEdit):
             return
         kind = self._map.kinds[line]
         node = self._map.nodes[line]
+        if kind == tm.KIND_GAP and line in self._map.comment_gap_at and node is not None:
+            # an empty line between explanation lines: another one right here
+            k = self._map.comment_gap_at[line]
+
+            def gap_op(_n):
+                tm.insert_comment_gap(node, k)
+                return None, "keep"
+            if not self.run_op(gap_op, require_node=False):
+                return
+            block = self.document().findBlockByNumber(min(line + 1, self.document().blockCount() - 1))
+            cur = QTextCursor(block)
+            cur.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+            self.setTextCursor(cur)
+            self.ensureCursorVisible()
+            self.statusMessage.emit("Empty line inserted - Ctrl+Z to undo")
+            return
         if kind == tm.KIND_GAP:
             target = node                     # another empty line at the same place
         elif kind in (tm.KIND_NODE, tm.KIND_COMMENT) and node is not None:
@@ -1694,6 +1769,9 @@ class TreeEditor(QPlainTextEdit):
         target = node
 
         def op(n):
+            if comment != target.comment:
+                target.comment_gaps = []          # the explanation was rewritten
+                target.comment_inline = True
             target.name, target.comment = name, comment
             return target, "end"
         self.run_op(op, require_node=False, message="Branch updated")
@@ -1707,7 +1785,7 @@ class TreeEditor(QPlainTextEdit):
         plain = mods == Qt.KeyboardModifier.NoModifier
         has_sel = self.textCursor().hasSelection()
         if plain and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not has_sel:
-            if self._smart_enter():
+            if self._smart_enter() or self._enter_keeps_guides():
                 return
         elif plain and key == Qt.Key.Key_Tab:
             if self._on_branch_line():
@@ -1763,6 +1841,37 @@ class TreeEditor(QPlainTextEdit):
             self.run_op(lambda n: (tm.add_child(n, tm.Node(""), first=True), "start"))
         else:
             self.run_op(lambda n: (tm.add_sibling_after(n, tm.Node("")), "start"))
+        return True
+
+    def _enter_keeps_guides(self) -> bool:
+        """Enter on an empty line, or at the end of an explanation line: the new
+        line keeps the vertical branch lines ("│") of the current line instead
+        of starting empty (which would cut the vertical lines)."""
+        self.ensure_parsed()
+        cur = self.textCursor()
+        line = cur.blockNumber()
+        if not 0 <= line < len(self._map):
+            return False
+        kind = self._map.kinds[line]
+        text = cur.block().text()
+        if kind == tm.KIND_GAP:
+            guides = text.rstrip()
+        elif kind == tm.KIND_COMMENT:
+            col = u16_to_cp(text, cur.positionInBlock())
+            if text[col:].strip():
+                return False                       # inside the text: normal Enter
+            m = tm._MARKER_START_RE.search(text)
+            guides = text[:m.start() if m else 0].rstrip()
+        else:
+            return False
+        if not guides:
+            return False                           # nothing to keep: normal Enter
+        cur.beginEditBlock()
+        cur.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+        cur.insertText("\n" + guides)
+        cur.endEditBlock()
+        self.setTextCursor(cur)
+        self.ensureCursorVisible()
         return True
 
     def _smart_backspace(self) -> bool:
@@ -2392,6 +2501,8 @@ class TreeEditor(QPlainTextEdit):
         """Where the paste goes: ("name", node, offset) / ("comment", node, k,
         offset) / ("gap", node)."""
         if kind == tm.KIND_GAP:
+            if line in self._map.comment_gap_at:
+                return ("cgap", node, self._map.comment_gap_at[line])
             return ("gap", node)
         segs = {part: (s, e) for part, s, e in tm.line_segments(text)}
         if kind == tm.KIND_COMMENT:
@@ -2411,12 +2522,20 @@ class TreeEditor(QPlainTextEdit):
     @staticmethod
     def _apply_paste(target, lines: List[str]) -> dict:
         kind = target[0]
+        if kind == "cgap":
+            # pasted on an empty line between explanation lines: the lines become
+            # explanation lines in place of that empty line
+            _, node, k = target
+            texts = [t.strip() for t in lines] or [""]
+            node.set_comment_gap(k, node.comment_gap(k) - 1)
+            tm.insert_comment_lines(node, k, texts)
+            last = k + len(texts) - 1
+            return {"node": node, "part": ("comment", last), "offset": len(node.comment[last])}
         if kind == "comment":
             _, node, k, off = target
             head, tail = node.comment[k][:off], node.comment[k][off:]
             node.comment[k] = head + (lines[0] if head else lines[0].lstrip())
-            for j, extra in enumerate(lines[1:], 1):
-                node.comment.insert(k + j, extra)
+            tm.insert_comment_lines(node, k + 1, lines[1:])
             last = k + len(lines) - 1
             end = len(node.comment[last])
             node.comment[last] += tail
@@ -2603,6 +2722,11 @@ def _draw_icon(p: QPainter, kind: str) -> None:
         for y, x_end in ((6, 9), (12, 12), (18, 7)):
             line((4, y), (x_end, y))
             line((15, y), (20, y))
+    elif kind == "report":                              # page with "!" (problem report)
+        line((14, 3), (5, 3), (5, 21), (19, 21), (19, 8), (14, 3))
+        line((14, 3), (14, 8), (19, 8))
+        line((12, 10.5), (12, 15))
+        p.drawEllipse(QPointF(12, 18), 0.6, 0.6)
 
 
 def make_dots_icon(colors: List[str]) -> QIcon:
@@ -3437,6 +3561,10 @@ class MainWindow(QMainWindow):
         self._build_statusbar()
 
         self.editor.statusMessage.connect(lambda m: self.statusBar().showMessage(m, 4000))
+        RECORDER.start()
+        RECORDER.watch_editor(self.editor)
+        for action in self.findChildren(QAction):
+            RECORDER.watch_action(action)
         self.editor.foldsChanged.connect(self._update_level_display)
         self.editor.cursorPositionChanged.connect(self._update_position)
         self.editor.openFileRequested.connect(self._open_dropped)
@@ -3499,6 +3627,7 @@ class MainWindow(QMainWindow):
         keys = ", ".join(s.toString(QKeySequence.SequenceFormat.NativeText) for s in a.shortcuts())
         a.setToolTip(f"{tip or text.replace('&', '')}" + (f"  ({keys})" if keys else ""))
         a.setStatusTip(tip or text.replace("&", ""))
+        RECORDER.watch_action(a)                   # noted before the command runs
         a.triggered.connect(slot)
         self.addAction(a)
         return a
@@ -3512,6 +3641,11 @@ class MainWindow(QMainWindow):
         self.a_save_as = A("Save &As…", self.save_as, "Ctrl+Shift+S")
         self.a_quit = A("E&xit", self.close)          # Ctrl+Q is "Delete line"
 
+        self.a_report = A("Save problem report (last minute)…", lambda: self.save_problem_report(),
+                          REPORT_SHORTCUT,
+                          "Something does not work? Press this right away: it saves a report of "
+                          "the last minute (keys, commands, text changes, function calls) that "
+                          "you can send to the developer")
         self.a_undo = A("&Undo", e.undo, QKeySequence.StandardKey.Undo)
         self.a_redo = A("&Redo", e.redo, [QKeySequence.StandardKey.Redo, "Ctrl+Y"])
         self.a_find = A("&Find…", self.findbar.open_bar, QKeySequence.StandardKey.Find)
@@ -3670,6 +3804,8 @@ class MainWindow(QMainWindow):
 
         m = mb.addMenu("&Help")
         m.addActions([self.a_shortcuts, self.a_about])
+        m.addSeparator()
+        m.addAction(self.a_report)
 
     def _build_toolbar(self) -> None:
         # Row 1: file + folding of the whole document
@@ -3708,6 +3844,8 @@ class MainWindow(QMainWindow):
             btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
             btn.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
             tb.addWidget(btn)
+        tb.addSeparator()
+        self._add_tool_buttons(tb, [(self.a_report, "Report problem")])
 
         # Row 2: editing branches
         self.addToolBarBreak()
@@ -3746,7 +3884,8 @@ class MainWindow(QMainWindow):
                 (self.a_up, "up"), (self.a_down, "down"), (self.a_left, "left"),
                 (self.a_right, "right"), (self.a_format, "format"),
                 (self.a_delete_line, "delete_line"), (self.a_column, "column"),
-                (self.a_expl_left, "expl_left"), (self.a_expl_right, "expl_right")):
+                (self.a_expl_left, "expl_left"), (self.a_expl_right, "expl_right"),
+                (self.a_report, "report")):
             action.setIcon(make_icon(kind, danger if kind in ("delete", "delete_line") else color))
         # Colour commands, their icons and the legend follow the theme.
         self._rebuild_colour_actions()
@@ -4422,6 +4561,7 @@ class MainWindow(QMainWindow):
             ("Move explanations left / right", "Alt+← / Alt+→  (selection, or whole document)"),
             ("Format document (auto-align all)", "Ctrl+Alt+L  (saving tidies lines, keeps # columns)"),
             ("Find", "Ctrl+F, F3, Shift+F3"),
+            ("Something wrong? Save a problem report of the last minute", REPORT_SHORTCUT),
             ("Raw newline (no auto item)", "Shift+Enter"),
         ]
         html = "<table cellspacing=6>"
@@ -4430,6 +4570,35 @@ class MainWindow(QMainWindow):
                      else f"<tr><td>{a}</td><td><code>{b}</code></td></tr>")
         html += "</table>"
         QMessageBox.information(self, "Keyboard shortcuts", html)
+
+    def save_problem_report(self, reason: str = "") -> Optional[str]:
+        """Write the last minute of activity to a text file for the developer."""
+        folder = report_folder()
+        name = time.strftime(f"{APP_NAME}-problem-report-%Y%m%d-%H%M%S.txt")
+        path = os.path.join(folder, name)
+        try:
+            text = RECORDER.report(self, reason)
+            os.makedirs(folder, exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        except Exception as ex:
+            QMessageBox.critical(self, "Problem report",
+                                 f"The problem report could not be saved:\n{ex}")
+            return None
+        RECORDER.note("report", f"saved {path}")
+        self.statusBar().showMessage(f"Problem report saved: {path}", 8000)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("Problem report saved")
+        box.setText("The report of the last minute was saved. Please send this file to the "
+                    "developer and describe in one sentence what went wrong.")
+        box.setInformativeText(f"{path}\n\nThe report contains the text of your tree.")
+        open_btn = box.addButton("Open folder", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        return path
 
     def show_about(self) -> None:
         QMessageBox.about(self, APP_NAME,
@@ -4443,7 +4612,260 @@ class MainWindow(QMainWindow):
             return
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("font_size", self.editor.font_size())
+        RECORDER.unwatch_editor(self.editor)
         e.accept()
+
+
+# --------------------------------------------------------------------------- #
+# Problem report: what happened in the last minute (F12 / Help menu)
+# --------------------------------------------------------------------------- #
+REPORT_SECONDS = 60
+REPORT_SHORTCUT = "F12"
+NO_RECORDING_ENV = "NODEON_NO_RECORDING"     # "1" = do not record function calls
+
+
+class ActivityRecorder(QObject):
+    """Remembers the last minute of what happened inside Nodeon so a problem
+    can be reported precisely:
+
+    * every call of a Nodeon function (name, file line, simple arguments),
+    * every key press and mouse click in the editor and every command,
+    * every change of the text (as a diff), status messages and errors.
+
+    Nothing leaves the computer: the data stays in memory and is only written
+    to a file when the user saves a problem report."""
+
+    MAX_CALLS = 250_000
+    MAX_EVENTS = 5_000
+    MAX_SNAPSHOTS = 300
+
+    def __init__(self) -> None:
+        super().__init__()
+        here = os.path.abspath(__file__)
+        self._files = {os.path.normcase(f) for f in
+                       (here, os.path.join(os.path.dirname(here), "treemodel.py"))}
+        self._file_ok: Dict[str, bool] = {}
+        self.calls: collections.deque = collections.deque(maxlen=self.MAX_CALLS)
+        self.events: collections.deque = collections.deque(maxlen=self.MAX_EVENTS)
+        self.snapshots: collections.deque = collections.deque(maxlen=self.MAX_SNAPSHOTS)
+        self.recording_calls = False
+        self._editors: List["TreeEditor"] = []
+        self._snapshot_pending = False
+        # the recorder's own functions are not interesting in the report
+        self._own_code = {f.__code__ for f in vars(ActivityRecorder).values()
+                          if callable(f) and hasattr(f, "__code__")}
+
+    # ---- function calls ------------------------------------------------
+    def start(self) -> None:
+        if os.environ.get(NO_RECORDING_ENV) == "1" or self.recording_calls:
+            return
+        if sys.getprofile() is not None:        # somebody else profiles: do not interfere
+            return
+        sys.setprofile(self._profile)
+        threading.setprofile(self._profile)
+        self.recording_calls = True
+
+    def stop(self) -> None:
+        if self.recording_calls and sys.getprofile() == self._profile:
+            sys.setprofile(None)
+            threading.setprofile(None)  # type: ignore[arg-type]
+        self.recording_calls = False
+
+    def _profile(self, frame, event, _arg) -> None:
+        if event != "call":
+            return
+        try:
+            self._record_call(frame)
+        except Exception:                 # recording must never disturb the app
+            pass
+
+    def _record_call(self, frame) -> None:
+        code = frame.f_code
+        ok = self._file_ok.get(code.co_filename)
+        if ok is None:                             # first call from this file
+            ok = os.path.normcase(os.path.abspath(code.co_filename)) in self._files
+            self._file_ok[code.co_filename] = ok
+        if not ok or code in self._own_code:
+            return
+        if getattr(code, "co_qualname", "").startswith("ActivityRecorder."):
+            self._own_code.add(code)               # nested helpers of the recorder
+            return
+        args = ""
+        n = code.co_argcount
+        if n:
+            loc = frame.f_locals
+            parts = []
+            for name in code.co_varnames[:n]:
+                if name == "self":
+                    continue
+                v = loc.get(name)
+                if isinstance(v, (bool, int, float)) or v is None:
+                    parts.append(f"{name}={v!r}")
+                elif isinstance(v, str):
+                    parts.append(f"{name}={v[:40]!r}")
+            args = ", ".join(parts)
+        self.calls.append((time.time(), code, frame.f_lineno, args))
+
+    # ---- user actions --------------------------------------------------
+    def watch_editor(self, editor: "TreeEditor") -> None:
+        self._editors.append(editor)
+        editor.installEventFilter(self)
+        editor.viewport().installEventFilter(self)
+        editor.statusMessage.connect(lambda m: self.note("status", m))
+        editor.document().contentsChanged.connect(lambda: self._queue_snapshot(editor))
+        self._take_snapshot(editor, "file opened")
+
+    def unwatch_editor(self, editor: "TreeEditor") -> None:
+        if editor in self._editors:
+            self._editors.remove(editor)
+
+    def watch_action(self, action: QAction) -> None:
+        if action.property("nodeon_recorded"):
+            return
+        action.setProperty("nodeon_recorded", True)
+        action.triggered.connect(lambda *_a, a=action: self.note(
+            "command", f"{a.text().replace('&', '')}  [{a.shortcut().toString()}]"
+                       f"{self._where()}"))
+
+    def note(self, kind: str, text: str) -> None:
+        self.events.append((time.time(), kind, text))
+
+    def _where(self) -> str:
+        ed = self._editors[-1] if self._editors else None
+        if ed is None:
+            return ""
+        try:
+            cur = ed.textCursor()
+            b = cur.block()
+            return (f"  @ line {b.blockNumber() + 1}, col {cur.positionInBlock() + 1}: "
+                    f"{b.text()[:80]!r}")
+        except RuntimeError:                      # editor already deleted
+            return ""
+
+    def eventFilter(self, obj, e) -> bool:
+        t = e.type()
+        if t == QEvent.Type.KeyPress and e.key() not in (
+                Qt.Key.Key_Shift, Qt.Key.Key_Control, Qt.Key.Key_Alt, Qt.Key.Key_Meta,
+                Qt.Key.Key_AltGr):
+            seq = QKeySequence(e.keyCombination()).toString()
+            if e.text() and e.text().isprintable() and e.modifiers() in (
+                    Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier):
+                seq = repr(e.text())
+            self.note("key", f"{seq}{self._where()}")
+        elif t == QEvent.Type.MouseButtonPress:
+            self.note("mouse", f"click at {e.position().toPoint().x()},"
+                               f"{e.position().toPoint().y()} (then see next lines)")
+            QTimer.singleShot(0, lambda: self.note("cursor", self._where().strip()))
+        return False
+
+    # ---- text snapshots ------------------------------------------------
+    def _queue_snapshot(self, editor) -> None:
+        if not self._snapshot_pending:
+            self._snapshot_pending = True
+            QTimer.singleShot(0, lambda: self._take_snapshot(editor, ""))
+
+    def _take_snapshot(self, editor, label: str) -> None:
+        self._snapshot_pending = False
+        try:
+            text = editor.toPlainText()
+            line = editor.textCursor().blockNumber() + 1
+        except RuntimeError:
+            return
+        if self.snapshots and self.snapshots[-1][1] == text:
+            return
+        self.snapshots.append((time.time(), text, line, label))
+
+    # ---- the report ----------------------------------------------------
+    def report(self, window: "MainWindow", reason: str = "") -> str:
+        now = time.time()
+        since = now - REPORT_SECONDS
+        stamp = lambda t: time.strftime("%H:%M:%S", time.localtime(t)) + f".{int(t % 1 * 1000):03d}"
+        ed = window.editor
+        out: List[str] = []
+        w = out.append
+        w(f"{APP_NAME} problem report")
+        w("=" * 60)
+        w(f"Created:       {time.strftime('%Y-%m-%d %H:%M:%S')}")
+        if reason:
+            w(f"Reason:        {reason}")
+        w(f"Version:       {APP_NAME} {APP_VERSION}")
+        w(f"Python / Qt:   {platform.python_version()} / PySide6 {_pyside_version()}")
+        w(f"System:        {platform.platform()}")
+        w(f"File:          {window.path or '(not saved yet)'}")
+        cur = ed.textCursor()
+        w(f"Cursor:        line {cur.blockNumber() + 1}, column {cur.positionInBlock() + 1}"
+          f"{' (selection)' if cur.hasSelection() else ''}")
+        w(f"Lines:         {ed.document().blockCount()}, folded branches: "
+          f"{sorted(h + 1 for h in ed.collapsed_headers())}")
+        w(f"Call recording: {'on' if self.recording_calls else 'off'}")
+        w("")
+        w("SELF-CHECK (consistency of the editor's internal state)")
+        w("-" * 60)
+        out.extend(window.editor.self_check() or ["OK - no problem found"])
+        w("")
+        w(f"USER ACTIONS - last {REPORT_SECONDS} seconds")
+        w("-" * 60)
+        events = [e for e in self.events if e[0] >= since]
+        out.extend(f"{stamp(t)}  {kind:8} {text}" for t, kind, text in events)
+        if not events:
+            w("(none)")
+        w("")
+        w(f"TEXT CHANGES - last {REPORT_SECONDS} seconds (unified diff, line numbers 1-based)")
+        w("-" * 60)
+        snaps = list(self.snapshots)
+        start = 0
+        while start < len(snaps) - 1 and snaps[start + 1][0] < since:
+            start += 1
+        snaps = snaps[start:]
+        if len(snaps) < 2:
+            w("(no change)")
+        for (_t0, a, _l0, _x), (t1, b, l1, label) in zip(snaps, snaps[1:]):
+            w(f"--- {stamp(t1)}  cursor line {l1}{'  ' + label if label else ''}")
+            diff = list(difflib.unified_diff(a.split("\n"), b.split("\n"), lineterm="", n=1))
+            out.extend(diff[2:] if len(diff) > 2 else ["(same text)"])
+        w("")
+        w(f"FUNCTION CALLS - last {REPORT_SECONDS} seconds (repeated calls are combined)")
+        w("-" * 60)
+        calls = [c for c in self.calls if c[0] >= since]
+        if not self.recording_calls and not calls:
+            w("(call recording is off)")
+        prev, count, first = None, 0, 0.0
+        for t, code, line, args in calls + [(0.0, None, 0, "")]:
+            key = (code, args)
+            if key == prev:
+                count += 1
+                continue
+            if prev is not None and prev[0] is not None:
+                pcode, pargs = prev
+                name = getattr(pcode, "co_qualname", pcode.co_name)
+                where = os.path.basename(pcode.co_filename)
+                w(f"{stamp(first)}  {name}({pargs})  [{where}:{pcode.co_firstlineno}]"
+                  + (f"  x{count}" if count > 1 else ""))
+            prev, count, first = key, 1, t
+        w("")
+        w("CURRENT TEXT")
+        w("-" * 60)
+        for i, line in enumerate(ed.toPlainText().split("\n"), 1):
+            w(f"{i:5}  {line}")
+        return "\n".join(out) + "\n"
+
+
+def _pyside_version() -> str:
+    try:
+        import PySide6
+        return PySide6.__version__
+    except Exception:              # pragma: no cover
+        return "?"
+
+
+RECORDER = ActivityRecorder()
+
+
+def report_folder() -> str:
+    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    if not base:
+        base = os.path.expanduser("~")
+    return os.path.join(base, f"{APP_NAME} problem reports")
 
 
 # --------------------------------------------------------------------------- #
@@ -4461,10 +4883,14 @@ def _install_excepthook() -> None:
     def hook(exc_type, exc, tb):
         msg = "".join(traceback.format_exception(exc_type, exc, tb))
         sys.stderr.write(msg)
+        RECORDER.note("ERROR", msg)
         if QApplication.instance() is not None:
             QMessageBox.critical(None, f"{APP_NAME} - unexpected error",
                                  "Something went wrong. Your text is still in the editor; "
-                                 "save it under a new name to be safe.\n\n" + msg[-2500:])
+                                 "save it under a new name to be safe.\n"
+                                 f"Press {REPORT_SHORTCUT} (Help > Save problem report) to save "
+                                 "a report of the last minute for the developer.\n\n"
+                                 + msg[-2500:])
     sys.excepthook = hook
 
 

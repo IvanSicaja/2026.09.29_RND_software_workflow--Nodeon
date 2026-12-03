@@ -68,7 +68,8 @@ class TreeError(Exception):
 # Model
 # --------------------------------------------------------------------------- #
 class Node:
-    __slots__ = ("name", "comment", "children", "parent", "gap_before", "comment_col")
+    __slots__ = ("name", "comment", "children", "parent", "gap_before", "comment_col",
+                 "comment_gaps", "comment_inline")
 
     def __init__(self, name: str = "", comment: Optional[List[str]] = None,
                  gap_before: int = 0) -> None:
@@ -79,6 +80,34 @@ class Node:
         self.gap_before: int = gap_before
         # Column of the "#" as it appears in the text (None = not placed yet).
         self.comment_col: Optional[int] = None
+        # Empty spacer lines inside the explanation: comment_gaps[k] = number of
+        # empty lines right above explanation line k (k >= 1). Kept so that an
+        # empty line typed between explanation lines is never lost.
+        self.comment_gaps: List[int] = []
+        # False = the name line itself has no explanation, the explanation starts
+        # on the line below (comment[0] is then an empty placeholder).
+        self.comment_inline: bool = True
+
+    def normalize_comment(self) -> None:
+        """Keep the explanation bookkeeping consistent after any change."""
+        if not self.comment_inline and (not self.comment or self.comment[0]
+                                        or self.comment == [""]):
+            if self.comment == [""]:
+                self.comment = []
+            self.comment_inline = True
+        if len(self.comment_gaps) > len(self.comment):
+            del self.comment_gaps[len(self.comment):]
+
+    def comment_gap(self, k: int) -> int:
+        """Empty lines right above explanation line k."""
+        return self.comment_gaps[k] if 0 <= k < len(self.comment_gaps) else 0
+
+    def set_comment_gap(self, k: int, count: int) -> None:
+        while len(self.comment_gaps) <= k:
+            self.comment_gaps.append(0)
+        self.comment_gaps[k] = max(0, count)
+        while self.comment_gaps and not self.comment_gaps[-1]:
+            self.comment_gaps.pop()
 
     def __repr__(self) -> str:
         return f"Node({self.name!r}, children={len(self.children)})"
@@ -138,12 +167,16 @@ class Node:
     def clone(self) -> "Node":
         new = Node(self.name, self.comment, self.gap_before)
         new.comment_col = self.comment_col
+        new.comment_gaps = list(self.comment_gaps)
+        new.comment_inline = self.comment_inline
         stack = [(self, new)]
         while stack:
             src, dst = stack.pop()
             for c in src.children:
                 cc = Node(c.name, c.comment, c.gap_before)
                 cc.comment_col = c.comment_col
+                cc.comment_gaps = list(c.comment_gaps)
+                cc.comment_inline = c.comment_inline
                 dst.append_child(cc)
                 stack.append((c, cc))
         return new
@@ -183,12 +216,15 @@ class FormatOptions:
 class LineMap:
     def __init__(self, doc: TreeDocument, kinds: List[str],
                  nodes: List[Optional[Node]], header: Dict[int, int],
-                 name_col: Dict[int, int]) -> None:
+                 name_col: Dict[int, int],
+                 comment_gap_at: Optional[Dict[int, int]] = None) -> None:
         self.doc = doc
         self.kinds = kinds
         self.nodes = nodes
         self.header = header        # id(node) -> line of the node
         self.name_col = name_col    # id(node) -> column where its name starts
+        # empty line inside an explanation -> index of the explanation line below it
+        self.comment_gap_at: Dict[int, int] = comment_gap_at or {}
         self._ranges: Optional[Dict[int, Tuple[int, int]]] = None
 
     def __len__(self) -> int:
@@ -281,6 +317,7 @@ def parse(text: str) -> Tuple[TreeDocument, LineMap]:
     nodes: List[Optional[Node]] = [None] * n_lines
     header: Dict[int, int] = {}
     name_col: Dict[int, int] = {}
+    comment_gap_at: Dict[int, int] = {}
 
     stack: List[Node] = [doc.root]   # stack[k] = latest node at depth k-1
     last: Optional[Node] = None
@@ -303,8 +340,18 @@ def parse(text: str) -> Tuple[TreeDocument, LineMap]:
             k = marker_at(rest)
             if k:
                 if last is not None:
+                    if not last.comment:
+                        # explanation starts below a name line without one
+                        last.comment.append("")
+                        last.comment_inline = False
+                        last.comment_col = lead
+                    k_line = len(last.comment)
+                    if pending:
+                        # empty lines between explanation lines belong to the explanation
+                        last.set_comment_gap(k_line, len(pending))
                     for j in pending:
                         nodes[j] = last
+                        comment_gap_at[j] = k_line
                     pending = []
                     last.comment.append(rest[k:].strip())
                     kinds[i], nodes[i] = KIND_COMMENT, last
@@ -332,7 +379,7 @@ def parse(text: str) -> Tuple[TreeDocument, LineMap]:
         last = node
 
     doc.trailing_blank = len(pending)
-    return doc, LineMap(doc, kinds, nodes, header, name_col)
+    return doc, LineMap(doc, kinds, nodes, header, name_col, comment_gap_at)
 
 
 # --------------------------------------------------------------------------- #
@@ -382,6 +429,7 @@ def render(doc: TreeDocument, opts: Optional[FormatOptions] = None,
     nodes: List[Optional[Node]] = []
     header: Dict[int, int] = {}
     name_col: Dict[int, int] = {}
+    comment_gap_at: Dict[int, int] = {}
 
     def emit(text: str, kind: str, node: Optional[Node]) -> None:
         out.append(text)
@@ -390,6 +438,8 @@ def render(doc: TreeDocument, opts: Optional[FormatOptions] = None,
 
     for p in doc.preamble:
         emit(p, KIND_PREAMBLE, None)
+    for n in doc.iter_nodes():
+        n.normalize_comment()
 
     stack: List[Tuple[Node, str, int]] = []
 
@@ -437,17 +487,21 @@ def render(doc: TreeDocument, opts: Optional[FormatOptions] = None,
         name_col[id(node)] = ncol
         if node.comment:
             node.comment_col = max(col, len(first) + 1)
-        emit(_with_comment(first, col, node.comment[0]) if node.comment else first,
+        inline = bool(node.comment) and node.comment_inline
+        emit(_with_comment(first, col, node.comment[0]) if inline else first,
              KIND_NODE, node)
         if len(node.comment) > 1:
             base = child_prefix + (VERT if node.children else "")
-            for c in node.comment[1:]:
+            for k, c in enumerate(node.comment[1:], 1):
+                for _ in range(node.comment_gap(k)):
+                    comment_gap_at[len(out)] = k
+                    emit(base.rstrip(), KIND_GAP, node)
                 emit(_with_comment(base, col, c), KIND_COMMENT, node)
         push_children(node, child_prefix)
 
     for _ in range(doc.trailing_blank):
         emit("", KIND_GAP, None)
-    return "\n".join(out), LineMap(doc, kinds, nodes, header, name_col)
+    return "\n".join(out), LineMap(doc, kinds, nodes, header, name_col, comment_gap_at)
 
 
 def format_text(text: str, opts: Optional[FormatOptions] = None) -> str:
@@ -778,8 +832,41 @@ def word_at(text: str, pos: int) -> Optional[Tuple[int, int]]:
 
 
 
+def insert_comment_gap(node: Node, k: int) -> None:
+    """Insert one empty line right above explanation line k (k >= 1) of node."""
+    if not 1 <= k < len(node.comment):
+        raise TreeError("This explanation line no longer exists")
+    node.set_comment_gap(k, node.comment_gap(k) + 1)
+
+
+def insert_comment_lines(node: Node, k: int, lines: List[str]) -> None:
+    """Insert explanation lines at index k (the empty lines above line k stay above)."""
+    for j, text in enumerate(lines):
+        node.comment.insert(k + j, text)
+        if k + j < len(node.comment_gaps):
+            node.comment_gaps.insert(k + j, 0)
+
+
+def _delete_comment_line(doc: TreeDocument, node: Node, k: int) -> None:
+    gaps = node.comment_gap(k)
+    del node.comment[k]
+    if k < len(node.comment_gaps):
+        del node.comment_gaps[k]
+    if gaps:                         # empty lines above it stay where they were
+        if k < len(node.comment):
+            node.set_comment_gap(k, node.comment_gap(k) + gaps)
+        else:
+            follower = node.children[0] if node.children else node_after_subtree(node)
+            if follower is not None:
+                follower.gap_before += gaps
+            else:
+                doc.trailing_blank += gaps
+    node.normalize_comment()
+
+
 def delete_row(doc: TreeDocument, kind: str, node: Optional[Node],
-               comment_index: int = 0, preamble_index: int = 0) -> None:
+               comment_index: int = 0, preamble_index: int = 0,
+               comment_gap_index: Optional[int] = None) -> None:
     """Delete exactly one row of the text.
 
     * branch row: the branch is removed; its sub-items stay and move up one
@@ -796,16 +883,27 @@ def delete_row(doc: TreeDocument, kind: str, node: Optional[Node],
         node.detach()
         for offset, kid in enumerate(kids):
             parent.insert_child(idx + offset, kid)
-        follower = parent.children[idx] if idx < len(parent.children) else None
-        if follower is not None:
-            follower.gap_before = max(follower.gap_before, node.gap_before)
+        # Only this one row goes: the empty lines above it stay (they move to
+        # the next row below, or to the end of the text).
+        if node.gap_before:
+            follower = parent.children[idx] if idx < len(parent.children) else None
+            if follower is None:
+                follower = node_after_subtree(parent) if parent.parent is not None else None
+            if follower is not None:
+                follower.gap_before += node.gap_before
+            else:
+                doc.trailing_blank += node.gap_before
         node.children = []
     elif kind == KIND_COMMENT and node is not None:
         if not 1 <= comment_index < len(node.comment):
             raise TreeError("This explanation line no longer exists")
-        del node.comment[comment_index]
+        _delete_comment_line(doc, node, comment_index)
     elif kind == KIND_GAP:
-        if node is not None:
+        if node is not None and comment_gap_index is not None:
+            if node.comment_gap(comment_gap_index) <= 0:
+                raise TreeError("Nothing to delete here")
+            node.set_comment_gap(comment_gap_index, node.comment_gap(comment_gap_index) - 1)
+        elif node is not None:
             if node.gap_before <= 0:
                 raise TreeError("Nothing to delete here")
             node.gap_before -= 1

@@ -1,0 +1,61 @@
+# --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# Only first time -> Git Initialization and First Commit
+
+local autorization	git config --global user.email ivansicaja@outlook.com
+local autorization	git config --global user.name IvanSicaja
+# --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# Git Initialization and First Commit
+
+cd C:/Users/Sicaja/Desktop/DB/05_DB_business-structures-and-light-assets/2019.01.01_SmartCodeACADEMY_Official/2026.09.29_GH_RND_software_workflow--Nodeon
+git init
+git remote add origin https://github.com/IvanSicaja/2026.10.15_RND_datascience_rca--system-test-lab.git
+git remote set-url https://github.com/IvanSicaja/2026.10.15_RND_datascience_rca--system-test-lab.git
+
+git remote set-url origin https://github.com/IvanSicaja/2026.10.15_RND_datascience_rca--system-test-lab.git
+git remote -v
+
+git add .
+git commit -m "v.0.0.0.1"
+git push origin main
+# -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# Subsequent Commits
+
+v0.0.1 - project structure set up
+v1.6.0 - .exe release | beta
+v1.5.4 - .exe release | gamma
+# -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+git log --oneline
+git status
+git add .
+git status
+git log --oneline
+
+git commit -m "
+v1.3.3
+
+### TODOs / To Fix
+
+### Fixed / Improved
+- fixed empty line creation to correctly preserve vertical lines
+- corrected cursor synchronization so edits always affect the intended line
+- added debug log button that records function calls from the last minute
+
+### Added / New Features
+
+### Additional Comment
+
+### All Req
+
+"
+
+git push origin main
+git log --oneline
+# --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# Fixing commits
+
+| Reset Mode        |  Commit History (`HEAD`) | Staging Files (Index) | Local Files (Working Directory) | Relative Command             | Commit ID Command (remain commit id you entered |
+| ------------------| :----------------------: | :-------------------: | :-----------------------------: | ---------------------------- | ----------------------------------------------- |
+| Soft              |            ✅            |           ❌         |                ❌                | git reset --soft HEAD~1     | git reset --soft commit id                      |
+| Mixed *(default)* |            ✅            |           ✅         |                ❌                | git reset HEAD~1            | git reset commit id                             |
+                                                                                                          | git reset --mixed HEAD~1    | git reset --mixed commit id                     |
+| Hard              |            ✅            |           ✅         |                ✅                | git reset --hard HEAD~1     | git reset --hard commit id                      |
