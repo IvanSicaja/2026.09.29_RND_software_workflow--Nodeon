@@ -31,14 +31,14 @@ git status
 git log --oneline
 
 git commit -m "
-v1.3.3
+v1.3.4
 
 ### TODOs / To Fix
 
 ### Fixed / Improved
-- fixed empty line creation to correctly preserve vertical lines
-- corrected cursor synchronization so edits always affect the intended line
-- added debug log button that records function calls from the last minute
+- added multi tab support so multiple files open in the same window
+- added Open Recent option next to the open icon
+- restored last opened files automatically on application start
 
 ### Added / New Features
 

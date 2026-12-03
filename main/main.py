@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import collections
 import difflib
+import getpass
+import hashlib
 import json
 import os
 import platform
@@ -48,8 +50,9 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBo
                                QListWidgetItem, QPushButton, QSizePolicy,
                                QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-                               QSpinBox, QTextEdit, QToolBar, QToolButton,
-                               QVBoxLayout, QWidget)
+                               QSpinBox, QStackedWidget, QTabBar, QTextEdit, QToolBar,
+                               QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 # --------------------------------------------------------------------------- #
 # Load treemodel.py - always the one next to this file
@@ -134,7 +137,7 @@ except ModelLoadError as _ex:
     MODEL_ERROR = str(_ex)
 
 APP_NAME = "Nodeon"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 COLLAPSED = 1                      # QTextBlock.userState() bit of a folded branch
 
 # Status marks for branch names (bits 1-8 of QTextBlock.userState(): 0 = none,
@@ -2722,6 +2725,9 @@ def _draw_icon(p: QPainter, kind: str) -> None:
         for y, x_end in ((6, 9), (12, 12), (18, 7)):
             line((4, y), (x_end, y))
             line((15, y), (20, y))
+    elif kind == "recent":                              # clock (recently opened)
+        p.drawEllipse(QPointF(12, 12), 8.5, 8.5)
+        line((12, 7), (12, 12), (15.5, 14.5))
     elif kind == "report":                              # page with "!" (problem report)
         line((14, 3), (5, 3), (5, 21), (19, 21), (19, 8), (14, 3))
         line((14, 3), (14, 8), (19, 8))
@@ -3522,8 +3528,13 @@ class FindBar(QWidget):
 class MainWindow(QMainWindow):
     MAX_RECENT = 10
 
-    def __init__(self, path: Optional[str] = None) -> None:
+    def __init__(self, path: Optional[str] = None,
+                 shell: Optional["TabbedWindow"] = None) -> None:
         super().__init__()
+        # shell = the tabbed main window this page lives in (None = own window)
+        self.shell = shell
+        if shell is not None:
+            self.setWindowFlags(Qt.WindowType.Widget)
         self.settings = QSettings("Nodeon", "Nodeon")
         _migrate_old_settings(self.settings)
         self.path: Optional[str] = None
@@ -3543,6 +3554,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.editor)
         lay.addWidget(self.legend)
         lay.addWidget(self.findbar)
+        self.central_layout = lay                 # the tab bar is placed on top of it
         self.setCentralWidget(central)
 
         self.editor.options = tm.FormatOptions(
@@ -3577,14 +3589,16 @@ class MainWindow(QMainWindow):
             dark = QApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
         self._set_dark(dark in (True, "true"), save=False)
 
-        geo = self.settings.value("geometry")
-        self._needs_default_geometry = geo is None or ui_version < UI_VERSION
-        if not self._needs_default_geometry:
-            self.restoreGeometry(geo)
-        else:
-            avail = QApplication.primaryScreen().availableGeometry()
-            self.resize(max(avail.width() // 2, 400), avail.height())
-        self.settings.setValue("ui_version", UI_VERSION)
+        self._needs_default_geometry = False
+        if shell is None:                         # inside tabs the main window does this
+            geo = self.settings.value("geometry")
+            self._needs_default_geometry = geo is None or ui_version < UI_VERSION
+            if not self._needs_default_geometry:
+                self.restoreGeometry(geo)
+            else:
+                avail = QApplication.primaryScreen().availableGeometry()
+                self.resize(max(avail.width() // 2, 400), avail.height())
+            self.settings.setValue("ui_version", UI_VERSION)
 
         show_legend = self.settings.value("show_legend", True, type=bool)
         self.legend.setVisible(show_legend)
@@ -3597,7 +3611,7 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
-        if self._needs_default_geometry:
+        if self._needs_default_geometry and self.shell is None:
             self._needs_default_geometry = False
             QTimer.singleShot(0, self._apply_default_geometry)
 
@@ -3639,7 +3653,19 @@ class MainWindow(QMainWindow):
         self.a_open = A("&Open…", self.open_dialog, QKeySequence.StandardKey.Open)
         self.a_save = A("&Save", self.save, QKeySequence.StandardKey.Save)
         self.a_save_as = A("Save &As…", self.save_as, "Ctrl+Shift+S")
-        self.a_quit = A("E&xit", self.close)          # Ctrl+Q is "Delete line"
+        self.a_quit = A("E&xit", lambda: (self.shell or self).close())   # Ctrl+Q = Delete line
+        self.a_recent = QAction("Open recent", self)
+        self.a_recent.setToolTip("Open one of the last opened trees")
+        self.a_clear_recent = A("Clear list", self._clear_recent, None,
+                                "Remove all entries from the list of recent files")
+        self.a_close_tab = A("&Close tab", self._close_tab, ["Ctrl+F4", "Ctrl+W"],
+                             "Close this tree (other tabs stay open)")
+        self.a_next_tab = A("Next tab", lambda: self.shell and self.shell.next_tab(1),
+                            ["Ctrl+Tab", "Ctrl+PgDown"], "Show the next tab")
+        self.a_prev_tab = A("Previous tab", lambda: self.shell and self.shell.next_tab(-1),
+                            ["Ctrl+Shift+Tab", "Ctrl+PgUp"], "Show the previous tab")
+        for a in (self.a_close_tab, self.a_next_tab, self.a_prev_tab):
+            a.setEnabled(self.shell is not None)
 
         self.a_report = A("Save problem report (last minute)…", lambda: self.save_problem_report(),
                           REPORT_SHORTCUT,
@@ -3774,10 +3800,17 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&File")
         m.addActions([self.a_new, self.a_open])
         self.recent_menu = m.addMenu("Open &recent")
+        self.recent_menu.aboutToShow.connect(self._rebuild_recent)   # always up to date
         m.addSeparator()
         m.addActions([self.a_save, self.a_save_as])
         m.addSeparator()
+        if self.shell is not None:
+            m.addActions([self.a_close_tab, self.a_next_tab, self.a_prev_tab])
+            m.addSeparator()
         m.addAction(self.a_quit)
+        self.recent_button_menu = QMenu(self)
+        self.recent_button_menu.aboutToShow.connect(
+            lambda: self._fill_recent_menu(self.recent_button_menu))
         self._rebuild_recent()
 
         m = mb.addMenu("&Edit")
@@ -3813,8 +3846,14 @@ class MainWindow(QMainWindow):
         tb.setObjectName("main_toolbar")
         tb.setMovable(False)
         self.addToolBar(tb)
+        self._add_tool_buttons(tb, [(self.a_open, "Open")])
+        self.recent_button = ActionButton(self.a_recent, "Recent", caption="▾")
+        self.recent_button.setMenu(self.recent_button_menu)
+        self.recent_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.recent_button.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
+        tb.addWidget(self.recent_button)
         self._add_tool_buttons(tb, [
-            (self.a_open, "Open"), (self.a_save, "Save"), None,
+            (self.a_save, "Save"), None,
             (self.a_collapse_all, "Collapse all"), (self.a_collapse_level, "Collapse level"),
             (self.a_expand_level, "Expand level"), (self.a_expand_all, "Expand all"), None,
         ])
@@ -3875,7 +3914,7 @@ class MainWindow(QMainWindow):
         color = "#c9ccd3" if dark else "#3b4048"
         danger = "#e5737c" if dark else "#c0392b"
         for action, kind in (
-                (self.a_open, "open"), (self.a_save, "save"),
+                (self.a_open, "open"), (self.a_recent, "recent"), (self.a_save, "save"),
                 (self.a_collapse_all, "collapse_all"), (self.a_collapse_level, "collapse_level"),
                 (self.a_expand_level, "expand_level"), (self.a_expand_all, "expand_all"),
                 (self.a_add_sibling, "add_item"), (self.a_add_child, "add_child"),
@@ -3935,6 +3974,12 @@ class MainWindow(QMainWindow):
         name = os.path.basename(self.path) if self.path else "Untitled"
         self.setWindowTitle(f"{name}[*] — {APP_NAME}")
         self.setWindowModified(self.editor.document().isModified())
+        if self.shell is not None:
+            self.shell.page_changed(self)
+
+    def is_pristine(self) -> bool:
+        """A new, untouched 'Untitled' tree (can be replaced by an opened file)."""
+        return self.path is None and not self.editor.document().isModified()
 
     def maybe_save(self) -> bool:
         if not self.editor.document().isModified():
@@ -4297,11 +4342,19 @@ class MainWindow(QMainWindow):
     def open_legend_dialog(self) -> None:
         LegendDialog(self).exec()
 
-    def _toggle_legend(self, on: bool) -> None:
+    def _toggle_legend(self, on: bool, sync: bool = True) -> None:
         self.legend.setVisible(bool(on))
+        self.a_legend.blockSignals(True)
+        self.a_legend.setChecked(bool(on))
+        self.a_legend.blockSignals(False)
         self.settings.setValue("show_legend", bool(on))
+        if sync and self.shell is not None:
+            self.shell.sync_settings(self, legend=bool(on))
 
     def new_file(self, ask: bool = True) -> None:
+        if ask and self.shell is not None:
+            self.shell.new_tab()                  # with tabs: a new tab
+            return
         if ask and not self.maybe_save():
             return
         self.path = None
@@ -4313,6 +4366,9 @@ class MainWindow(QMainWindow):
         self._update_title()
 
     def open_dialog(self) -> None:
+        if self.shell is not None:
+            self.shell.open_dialog()
+            return
         if not self.maybe_save():
             return
         start = os.path.dirname(self.path) if self.path else str(self.settings.value("last_dir", ""))
@@ -4322,6 +4378,9 @@ class MainWindow(QMainWindow):
             self.load_file(path)
 
     def _open_dropped(self, path: str) -> None:
+        if self.shell is not None:
+            self.shell.open_paths([path])
+            return
         if self.maybe_save():
             self.load_file(path)
 
@@ -4490,24 +4549,64 @@ class MainWindow(QMainWindow):
         self.settings.setValue("recent", [p for p in self._recent() if p != path])
         self._rebuild_recent()
 
-    def _rebuild_recent(self) -> None:
-        self.recent_menu.clear()
+    def _clear_recent(self) -> None:
+        self.settings.setValue("recent", [])
+        self._rebuild_recent()
+
+    def _fill_recent_menu(self, menu: QMenu) -> None:
+        """Last opened files, newest first (a missing file is marked, choosing it
+        offers to locate it)."""
+        menu.clear()
         items = self._recent()
-        for p in items:
-            a = self.recent_menu.addAction(p)
+        for i, p in enumerate(items):
+            missing = not os.path.isfile(p)
+            text = f"{p}  (not found)" if missing else p
+            a = menu.addAction(text.replace("&", "&&"))
+            a.setData(p)
+            a.setToolTip(p)
+            if missing:
+                f = a.font()
+                f.setItalic(True)
+                a.setFont(f)
             a.triggered.connect(lambda _=False, p=p: self._open_recent(p))
-        self.recent_menu.setEnabled(bool(items))
+        if not items:
+            a = menu.addAction("(no recent files)")
+            a.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction(self.a_clear_recent)
+        self.a_clear_recent.setEnabled(bool(items))
+
+    def _rebuild_recent(self) -> None:
+        self._fill_recent_menu(self.recent_menu)
+        self.recent_menu.setEnabled(True)
+
+    def recent_paths_in_menu(self) -> List[str]:
+        """The file paths listed in File > Open recent (for tests and the shell)."""
+        return [a.data() for a in self.recent_menu.actions() if isinstance(a.data(), str)]
 
     def _open_recent(self, path: str) -> None:
+        if self.shell is not None:
+            self.shell.open_paths([path])
+            return
+        if not os.path.isfile(path):
+            path = resolve_missing_file(self, path, self.settings)
+            if not path:
+                return
         if self.maybe_save():
             self.load_file(path)
+
+    def _close_tab(self) -> None:
+        if self.shell is not None:
+            self.shell.close_page(self)
 
     # ---- view ------------------------------------------------------------
     def _zoom(self, step: int) -> None:
         size = DEFAULT_FONT_SIZE if step == 0 else self.editor.font_size() + step
         self.editor.set_font_size(size)
+        if self.shell is not None:
+            self.shell.sync_settings(self, font_size=self.editor.font_size())
 
-    def _set_dark(self, dark: bool, save: bool = True) -> None:
+    def _set_dark(self, dark: bool, save: bool = True, sync: bool = True) -> None:
         apply_app_palette(QApplication.instance(), dark)
         self.editor.set_theme(Theme(dark))
         self._refresh_icons(dark)
@@ -4516,6 +4615,8 @@ class MainWindow(QMainWindow):
         self.a_dark.blockSignals(False)
         if save:
             self.settings.setValue("dark", dark)
+        if sync and save and self.shell is not None:
+            self.shell.sync_settings(self, dark=dark)
 
     def open_settings(self) -> None:
         dlg = SettingsDialog(self, self.editor.options, self.format_on_save)
@@ -4527,6 +4628,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("comment_gap", dlg.gap.value())
         self.settings.setValue("format_on_save", self.format_on_save)
         self.editor.format_document()
+        if self.shell is not None:
+            self.shell.sync_settings(self, options=self.editor.options,
+                                     format_on_save=self.format_on_save)
 
     def _legend_help_rows(self) -> List[Tuple[str, str]]:
         pal = self.editor.colours
@@ -4562,6 +4666,8 @@ class MainWindow(QMainWindow):
             ("Format document (auto-align all)", "Ctrl+Alt+L  (saving tidies lines, keeps # columns)"),
             ("Find", "Ctrl+F, F3, Shift+F3"),
             ("Something wrong? Save a problem report of the last minute", REPORT_SHORTCUT),
+            ("Next / previous tab", "Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PgDown / PgUp)"),
+            ("Close tab", "Ctrl+W or Ctrl+F4"),
             ("Raw newline (no auto item)", "Shift+Enter"),
         ]
         html = "<table cellspacing=6>"
@@ -4610,10 +4716,502 @@ class MainWindow(QMainWindow):
         if not self.maybe_save():
             e.ignore()
             return
-        self.settings.setValue("geometry", self.saveGeometry())
+        if self.shell is None:
+            self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("font_size", self.editor.font_size())
         RECORDER.unwatch_editor(self.editor)
         e.accept()
+
+
+# --------------------------------------------------------------------------- #
+# Missing files (moved or renamed outside Nodeon)
+# --------------------------------------------------------------------------- #
+def _nearest_existing_folder(path: str) -> str:
+    folder = os.path.dirname(os.path.abspath(path))
+    while folder and not os.path.isdir(folder):
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return os.path.expanduser("~")
+        folder = parent
+    return folder or os.path.expanduser("~")
+
+
+def replace_recent_path(settings: QSettings, old: str, new: Optional[str]) -> None:
+    """Put `new` at the place of `old` in the recent-files list (None = remove old)."""
+    v = settings.value("recent", [])
+    items = [v] if isinstance(v, str) else [p for p in (v or []) if isinstance(p, str)]
+    out: List[str] = []
+    for p in items:
+        if os.path.normcase(p) == os.path.normcase(old):
+            p = new
+        if p and all(os.path.normcase(p) != os.path.normcase(q) for q in out):
+            out.append(p)
+    settings.setValue("recent", out[: MainWindow.MAX_RECENT])
+
+
+def resolve_missing_file(parent: QWidget, path: str, settings: QSettings) -> Optional[str]:
+    """Ask what to do with a file that is no longer where it was. Returns the
+    path to open (located by the user) or None."""
+    return ask_missing_file(parent, path, settings)[1]
+
+
+def ask_missing_file(parent: QWidget, path: str,
+                     settings: QSettings) -> Tuple[str, Optional[str]]:
+    """('open', new path) after 'Locate file…'; ('remove', None) = removed from the
+    recent files and the session; ('skip', None) = not now, asked again next time."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle(f"{APP_NAME} - file not found")
+    box.setText(f"“{os.path.basename(path)}” was not found.")
+    box.setInformativeText(f"{path}\n\nIt was probably moved, renamed or deleted outside "
+                           f"{APP_NAME}. Locate it to open it from its new place.")
+    locate = box.addButton("Locate file…", QMessageBox.ButtonRole.AcceptRole)
+    remove = box.addButton("Remove from list", QMessageBox.ButtonRole.DestructiveRole)
+    box.addButton("Skip", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(locate)
+    box.exec()
+    clicked = box.clickedButton()
+    RECORDER.note("missing", f"{path}: {clicked.text() if clicked else 'closed'}")
+    if clicked is remove:
+        replace_recent_path(settings, path, None)
+        return "remove", None
+    if clicked is not locate:
+        return "skip", None
+    start = os.path.join(_nearest_existing_folder(path), os.path.basename(path))
+    new, _ = QFileDialog.getOpenFileName(parent, f"Locate “{os.path.basename(path)}”", start,
+                                         "Text files (*.txt);;All files (*)")
+    if not new:
+        return "skip", None
+    new = os.path.abspath(new)
+    replace_recent_path(settings, path, new)
+    # The colour marks are kept next to the tree ("<name>.marks.json"). When the tree
+    # was renamed, take the marks along (copy - the old file is left untouched).
+    old_marks, new_marks = MainWindow.marks_path(path), MainWindow.marks_path(new)
+    if os.path.isfile(old_marks) and not os.path.exists(new_marks):
+        try:
+            with open(old_marks, "rb") as src, open(new_marks, "wb") as dst:
+                dst.write(src.read())
+        except OSError:
+            pass                                    # the tree still opens, without marks
+    return "open", new
+
+
+def _same_file(a: Optional[str], b: Optional[str]) -> bool:
+    return bool(a and b) and (os.path.normcase(os.path.abspath(a))
+                              == os.path.normcase(os.path.abspath(b)))
+
+
+# --------------------------------------------------------------------------- #
+# The main window with tabs (one tab per tree, like PyCharm)
+# --------------------------------------------------------------------------- #
+class TabbedWindow(QMainWindow):
+    """Holds one MainWindow page per open tree. The tab bar sits right above the
+    tree of the page that is shown. Opened files are remembered and opened
+    again at the next start."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.settings = QSettings("Nodeon", "Nodeon")
+        _migrate_old_settings(self.settings)
+        self.setAcceptDrops(True)
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.tabbar = QTabBar()
+        self.tabbar.setObjectName("file_tabs")
+        self.tabbar.setTabsClosable(True)
+        self.tabbar.setMovable(True)
+        self.tabbar.setExpanding(False)
+        self.tabbar.setDocumentMode(True)
+        self.tabbar.setUsesScrollButtons(True)
+        self.tabbar.setElideMode(Qt.TextElideMode.ElideMiddle)
+        self.tabbar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tabbar.currentChanged.connect(self._current_changed)
+        self.tabbar.tabCloseRequested.connect(lambda i: self.close_page(self.page(i)))
+        self.tabbar.tabMoved.connect(self._tab_moved)
+        self.tabbar.customContextMenuRequested.connect(self._tab_menu)
+        self._restoring = False
+        self._closing = False
+        self._skipped: List[str] = []             # missing files the user skipped
+
+        ui_version = int(self.settings.value("ui_version", 0) or 0)
+        geo = self.settings.value("geometry")
+        self._needs_default_geometry = geo is None or ui_version < UI_VERSION
+        if not self._needs_default_geometry:
+            self.restoreGeometry(geo)
+        else:
+            avail = QApplication.primaryScreen().availableGeometry()
+            self.resize(max(avail.width() // 2, 400), avail.height())
+        self.settings.setValue("ui_version", UI_VERSION)
+        self._restoring = True                    # do not overwrite the saved session
+        self._add_page(MainWindow(None, shell=self))
+        self._restoring = False
+
+    # ---- pages -------------------------------------------------------------
+    def pages(self) -> List[MainWindow]:
+        return [self.stack.widget(i) for i in range(self.stack.count())]
+
+    def page(self, index: int) -> Optional[MainWindow]:
+        w = self.stack.widget(index)
+        return w if isinstance(w, MainWindow) else None
+
+    def current(self) -> MainWindow:
+        return self.stack.currentWidget()
+
+    def _add_page(self, page: MainWindow, activate: bool = True) -> MainWindow:
+        index = self.stack.addWidget(page)
+        self.tabbar.addTab("")
+        page.editor.document().modificationChanged.connect(lambda _m, p=page: self.page_changed(p))
+        page.windowTitleChanged.connect(lambda _t, p=page: self.page_changed(p))
+        self.page_changed(page)
+        if activate:
+            self.tabbar.setCurrentIndex(index)
+        return page
+
+    def new_tab(self) -> MainWindow:
+        page = self._add_page(MainWindow(None, shell=self))
+        self.save_session()
+        return page
+
+    def find_page(self, path: str) -> Optional[MainWindow]:
+        return next((p for p in self.pages() if _same_file(p.path, path)), None)
+
+    def activate(self, page: MainWindow) -> None:
+        self.tabbar.setCurrentIndex(self.stack.indexOf(page))
+
+    def open_dialog(self) -> None:
+        cur = self.current()
+        start = (os.path.dirname(cur.path) if cur and cur.path
+                 else str(self.settings.value("last_dir", "")))
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open tree", start,
+                                                "Text files (*.txt);;All files (*)")
+        if paths:
+            self.open_paths(paths)
+
+    def open_paths(self, paths: List[str], ask_missing: bool = True) -> List[MainWindow]:
+        """Open every file in its own tab (or show its tab if it is open already).
+        A file that is not found can be located; returns the pages opened/shown."""
+        shown: List[MainWindow] = []
+        for path in paths:
+            if not path:
+                continue
+            path = os.path.abspath(path)
+            if not os.path.isfile(path):
+                if not ask_missing:
+                    continue
+                old = path
+                choice, path = ask_missing_file(self, old, self.settings)
+                self._skipped = [p for p in self._skipped if not _same_file(p, old)]
+                if choice == "skip":
+                    self._skipped.append(old)        # asked again at the next start
+                if not path:
+                    continue
+            page = self.find_page(path)
+            if page is None:
+                page = self._open_in_tab(path)
+            if page is not None:
+                self.activate(page)
+                shown.append(page)
+        self.save_session()
+        return shown
+
+    def _open_in_tab(self, path: str) -> Optional[MainWindow]:
+        cur = self.current()
+        if cur is not None and cur.is_pristine():
+            return cur if cur.load_file(path) else None    # reuse the empty "Untitled" tab
+        page = MainWindow(None, shell=self)
+        if not page.load_file(path):
+            page.deleteLater()
+            return None
+        return self._add_page(page)
+
+    def close_page(self, page: Optional[MainWindow]) -> bool:
+        """Close one tab (asks to save first). The last tab is replaced by a new one."""
+        if page is None or not page.maybe_save():
+            return False
+        page.editor.document().setModified(False)        # asked already
+        page.close()
+        if page.isAncestorOf(self.tabbar):                # keep the shared tab bar alive
+            self.tabbar.hide()
+            self.tabbar.setParent(self)
+        index = self.stack.indexOf(page)
+        self.stack.removeWidget(page)
+        self.tabbar.removeTab(index)
+        page.setParent(None)
+        page.deleteLater()
+        if self.stack.count() == 0 and not self._closing:
+            self.new_tab()
+        self._current_changed(self.tabbar.currentIndex())
+        self.save_session()
+        return True
+
+    def close_others(self, keep: Optional[MainWindow]) -> None:
+        for page in [p for p in self.pages() if p is not keep]:
+            if not self.close_page(page):
+                return
+
+    def next_tab(self, step: int) -> None:
+        n = self.tabbar.count()
+        if n > 1:
+            self.tabbar.setCurrentIndex((self.tabbar.currentIndex() + step) % n)
+
+    def _tab_moved(self, frm: int, to: int) -> None:
+        w = self.stack.widget(frm)
+        self.stack.removeWidget(w)
+        self.stack.insertWidget(to, w)
+        self.stack.setCurrentIndex(self.tabbar.currentIndex())
+        self.save_session()
+
+    def _current_changed(self, index: int) -> None:
+        page = self.page(index)
+        if page is None:
+            return
+        self.stack.setCurrentWidget(page)
+        page.central_layout.insertWidget(0, self.tabbar)   # tabs right above the tree
+        self.tabbar.show()
+        self.page_changed(page)
+        page.editor.setFocus()
+        if not self._restoring:
+            self.save_session()
+
+    def page_changed(self, page: MainWindow) -> None:
+        index = self.stack.indexOf(page)
+        if index < 0 or index >= self.tabbar.count():
+            return
+        name = os.path.basename(page.path) if page.path else "Untitled"
+        modified = page.editor.document().isModified()
+        self.tabbar.setTabText(index, ("● " if modified else "") + name)
+        self.tabbar.setTabToolTip(index, page.path or "Not saved yet")
+        if page is self.current():
+            self.setWindowTitle(f"{name}[*] — {APP_NAME}")
+            self.setWindowModified(modified)
+
+    def _tab_menu(self, pos: QPoint) -> None:
+        page = self.page(self.tabbar.tabAt(pos))
+        if page is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("Close", lambda: self.close_page(page))
+        menu.addAction("Close other tabs", lambda: self.close_others(page))
+        menu.addAction("Close all tabs", lambda: self.close_others(None))
+        if page.path:
+            menu.addSeparator()
+            menu.addAction("Copy path",
+                           lambda: QApplication.clipboard().setText(page.path or ""))
+            menu.addAction("Open containing folder", lambda: QDesktopServices.openUrl(
+                QUrl.fromLocalFile(os.path.dirname(page.path or ""))))
+        menu.exec(self.tabbar.mapToGlobal(pos))
+
+    # ---- settings that all tabs share ---------------------------------------
+    def sync_settings(self, source: MainWindow, dark: Optional[bool] = None,
+                      legend: Optional[bool] = None, font_size: Optional[float] = None,
+                      options=None, format_on_save: Optional[bool] = None) -> None:
+        for page in self.pages():
+            if page is source:
+                continue
+            if dark is not None:
+                page._set_dark(dark, save=False, sync=False)
+            if legend is not None:
+                page._toggle_legend(legend, sync=False)
+            if font_size is not None:
+                page.editor.set_font_size(font_size)
+            if options is not None:
+                page.editor.options = tm.FormatOptions(options.min_comment_column,
+                                                       options.comment_gap)
+            if format_on_save is not None:
+                page.format_on_save = format_on_save
+
+    # ---- session: the open files are opened again at the next start ----------
+    def _list_setting(self, key: str) -> list:
+        v = self.settings.value(key, [])
+        return [v] if isinstance(v, str) else list(v or [])
+
+    def save_session(self) -> None:
+        if self._restoring or self._closing:
+            return
+        files, cursors, current = [], [], 0
+        for page in self.pages():
+            if not page.path:
+                continue
+            if page is self.current():
+                current = len(files)
+            cur = page.editor.textCursor()
+            files.append(page.path)
+            cursors.append(f"{cur.blockNumber()}:{cur.positionInBlock()}")
+        for path in self._skipped:                # not found this time: keep for next time
+            if not any(_same_file(path, f) for f in files):
+                files.append(path)
+                cursors.append("0:0")
+        self.settings.setValue("session/files", files)
+        self.settings.setValue("session/cursors", cursors)
+        self.settings.setValue("session/current", current)
+
+    def restore_session(self, extra: Optional[List[str]] = None) -> None:
+        """Open the files of the last session, then `extra` (command line)."""
+        files = [f for f in self._list_setting("session/files") if isinstance(f, str)]
+        cursors = [str(c) for c in self._list_setting("session/cursors")]
+        try:
+            current = int(self.settings.value("session/current", 0) or 0)
+        except (TypeError, ValueError):
+            current = 0
+        self._restoring = True
+        opened: List[Optional[MainWindow]] = []
+        try:
+            for i, path in enumerate(files):
+                pages = self.open_paths([path])
+                page = pages[0] if pages else None
+                opened.append(page)
+                if page is not None and i < len(cursors) and _same_file(page.path, path):
+                    self._restore_cursor(page, cursors[i])
+        finally:
+            self._restoring = False
+        if 0 <= current < len(opened) and opened[current] is not None:
+            self.activate(opened[current])
+        if extra:
+            self.open_paths(extra)
+        self.save_session()
+
+    @staticmethod
+    def _restore_cursor(page: MainWindow, spec: str) -> None:
+        try:
+            line, col = (int(x) for x in spec.split(":"))
+        except ValueError:
+            return
+        doc = page.editor.document()
+        block = doc.findBlockByNumber(max(0, min(line, doc.blockCount() - 1)))
+        cur = QTextCursor(block)
+        cur.setPosition(block.position() + max(0, min(col, block.length() - 1)))
+        page.editor.setTextCursor(cur)
+        page.editor.ensureCursorVisible()
+
+    # ---- another start of Nodeon sends its files here --------------------------
+    def receive_paths(self, paths: List[str]) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if paths:
+            self.open_paths(paths)
+
+    # ---- window ---------------------------------------------------------------
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        if self._needs_default_geometry:
+            self._needs_default_geometry = False
+            QTimer.singleShot(0, self._apply_default_geometry)
+
+    def _apply_default_geometry(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry()
+        frame = self.frameGeometry()
+        extra_w = max(0, frame.width() - self.width())
+        extra_h = max(0, frame.height() - self.height())
+        self.resize(max(avail.width() // 2 - extra_w, self.minimumSizeHint().width()),
+                    avail.height() - extra_h)
+        self.move(avail.x() + (avail.width() - self.frameGeometry().width()) // 2, avail.y())
+
+    def dragEnterEvent(self, e) -> None:
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e) -> None:
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            e.acceptProposedAction()
+            self.open_paths(paths)
+
+    def closeEvent(self, e) -> None:
+        self.save_session()                       # before any tab is closed
+        current = self.current()
+        for page in [current] + [p for p in self.pages() if p is not current]:
+            if page is None:
+                continue
+            if page.editor.document().isModified():
+                self.activate(page)
+                if not page.maybe_save():
+                    e.ignore()
+                    return
+                page.editor.document().setModified(False)
+        self.save_session()                       # "Save as" may have changed paths
+        self._closing = True
+        for page in self.pages():
+            page.close()
+        self.settings.setValue("geometry", self.saveGeometry())
+        e.accept()
+
+
+# --------------------------------------------------------------------------- #
+# Only one Nodeon: a second start hands its files to the running one
+# --------------------------------------------------------------------------- #
+SINGLE_INSTANCE_ENV = "NODEON_SINGLE_INSTANCE"   # "0" = every start opens its own window
+
+
+def instance_server_name() -> str:
+    try:
+        user = getpass.getuser()
+    except Exception:                              # pragma: no cover
+        user = "user"
+    where = QSettings("Nodeon", "Nodeon").fileName()
+    return "Nodeon-" + hashlib.sha1(f"{user}|{where}".encode("utf-8")).hexdigest()[:16]
+
+
+def send_to_running_instance(paths: List[str], name: Optional[str] = None,
+                             timeout_ms: int = 500) -> bool:
+    """True = a running Nodeon took the files (this start can end)."""
+    sock = QLocalSocket()
+    sock.connectToServer(name or instance_server_name())
+    if not sock.waitForConnected(timeout_ms):
+        return False
+    sock.write(json.dumps([os.path.abspath(p) for p in paths]).encode("utf-8"))
+    sock.flush()
+    ok = sock.bytesToWrite() == 0 or sock.waitForBytesWritten(2000)
+    ok = ok and sock.state() == QLocalSocket.LocalSocketState.ConnectedState
+    sock.disconnectFromServer()
+    if sock.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+        sock.waitForDisconnected(1000)
+    return ok
+
+
+class InstanceServer(QObject):
+    """Listens for files sent by another start of Nodeon."""
+
+    def __init__(self, on_paths: Callable[[List[str]], None],
+                 name: Optional[str] = None) -> None:
+        super().__init__()
+        self._on_paths = on_paths
+        self.name = name or instance_server_name()
+        self.server = QLocalServer(self)
+        self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        if not self.server.listen(self.name):
+            QLocalServer.removeServer(self.name)          # left over after a crash
+            self.server.listen(self.name)
+        self.server.newConnection.connect(self._accept)
+        self._buffers: Dict[int, bytearray] = {}
+
+    @property
+    def listening(self) -> bool:
+        return self.server.isListening()
+
+    def _accept(self) -> None:
+        while self.server.hasPendingConnections():
+            conn = self.server.nextPendingConnection()
+            key = id(conn)
+            self._buffers[key] = bytearray()
+            conn.readyRead.connect(lambda c=conn, k=key: self._buffers[k].extend(bytes(c.readAll())))
+            conn.disconnected.connect(lambda c=conn, k=key: self._finish(c, k))
+
+    def _finish(self, conn, key: int) -> None:
+        data = self._buffers.pop(key, bytearray()) + bytes(conn.readAll())
+        conn.deleteLater()
+        try:
+            paths = json.loads(data.decode("utf-8") or "[]")
+        except (ValueError, UnicodeDecodeError):
+            return
+        if isinstance(paths, list):
+            self._on_paths([p for p in paths if isinstance(p, str)])
+
+    def close(self) -> None:
+        self.server.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -4727,11 +5325,20 @@ class ActivityRecorder(QObject):
             "command", f"{a.text().replace('&', '')}  [{a.shortcut().toString()}]"
                        f"{self._where()}"))
 
+    @staticmethod
+    def _alive(editor) -> bool:
+        try:
+            editor.objectName()
+            return True
+        except RuntimeError:                      # already deleted by Qt
+            return False
+
     def note(self, kind: str, text: str) -> None:
         self.events.append((time.time(), kind, text))
 
     def _where(self) -> str:
-        ed = self._editors[-1] if self._editors else None
+        visible = [e for e in self._editors if self._alive(e) and e.isVisible()]
+        ed = visible[-1] if visible else (self._editors[-1] if self._editors else None)
         if ed is None:
             return ""
         try:
@@ -4792,6 +5399,9 @@ class ActivityRecorder(QObject):
         w(f"Python / Qt:   {platform.python_version()} / PySide6 {_pyside_version()}")
         w(f"System:        {platform.platform()}")
         w(f"File:          {window.path or '(not saved yet)'}")
+        if getattr(window, "shell", None) is not None:
+            tabs = [p.path or "Untitled" for p in window.shell.pages()]
+            w(f"Open tabs:     {len(tabs)} - " + " | ".join(os.path.basename(t) for t in tabs))
         cur = ed.textCursor()
         w(f"Cursor:        line {cur.blockNumber() + 1}, column {cur.positionInBlock() + 1}"
           f"{' (selection)' if cur.hasSelection() else ''}")
@@ -4907,10 +5517,18 @@ def main() -> int:
         ui_font.setPointSizeF(ui_font.pointSizeF() + 1)
         app.setFont(ui_font)
     _install_excepthook()
-    path = sys.argv[1] if len(sys.argv) > 1 else None
-    win = MainWindow(path)
+    paths = [os.path.abspath(p) for p in sys.argv[1:] if p.strip()]
+    single = os.environ.get(SINGLE_INSTANCE_ENV, "1") != "0"
+    if single and send_to_running_instance(paths):
+        return 0                                  # the running Nodeon opens them
+    win = TabbedWindow()
+    server = InstanceServer(win.receive_paths) if single else None
     win.show()
-    return app.exec()
+    QTimer.singleShot(0, lambda: win.restore_session(paths))
+    code = app.exec()
+    if server is not None:
+        server.close()
+    return code
 
 
 if __name__ == "__main__":
